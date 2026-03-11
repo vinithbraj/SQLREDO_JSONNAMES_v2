@@ -116,6 +116,7 @@ CREATE TABLE IF NOT EXISTS flathr."FractionGroupSequence" (
 
     "FractionGroupNumber" INT,
     "NumberOfFractionsPlanned" INT,
+    "NumberOfFractionsDelivered" INT,
     "NumberOfBeams" INT,
     "NumberOfBrachyApplicationSetups" INT,
 
@@ -123,6 +124,9 @@ CREATE TABLE IF NOT EXISTS flathr."FractionGroupSequence" (
     "NumberOfFractionPatternDigitsPerDay" INT,
     "RepeatFractionCycleLength" INT
 );
+
+ALTER TABLE flathr."FractionGroupSequence"
+ADD COLUMN IF NOT EXISTS "NumberOfFractionsDelivered" INT;
 
 -- ----------------------------
 -- PatientSetupSequence
@@ -349,6 +353,7 @@ BEGIN
                 "SOPInstanceUID",
                 "FractionGroupNumber",
                 "NumberOfFractionsPlanned",
+                "NumberOfFractionsDelivered",
                 "NumberOfBeams",
                 "NumberOfBrachyApplicationSetups",
                 "FractionPattern",
@@ -359,6 +364,7 @@ BEGIN
                 sop_uid,
                 flathr.get_int(fg,'FractionGroupNumber'),
                 flathr.get_int(fg,'NumberOfFractionsPlanned'),
+                flathr.get_int(fg,'NumberOfFractionsDelivered'),
                 flathr.get_int(fg,'NumberOfBeams'),
                 flathr.get_int(fg,'NumberOfBrachyApplicationSetups'),
                 flathr.get_text(fg,'FractionPattern'),
