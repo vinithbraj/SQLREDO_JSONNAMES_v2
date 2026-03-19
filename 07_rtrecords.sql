@@ -38,8 +38,16 @@ CREATE TABLE IF NOT EXISTS flathr."TreatmentSessionBeamSequence" (
     "SOPInstanceUID" TEXT REFERENCES flathr."RTRECORD"("SOPInstanceUID"),
 
     "BeamNumber" INT,
-    "TreatmentDeliveryType" TEXT
+    "TreatmentDeliveryType" TEXT,
+    "ReferencedBeamNumber" INT,
+    "CurrentFractionNumber" INT,
+    "TreatmentTerminationStatus" TEXT
 );
+
+ALTER TABLE flathr."TreatmentSessionBeamSequence"
+    ADD COLUMN IF NOT EXISTS "ReferencedBeamNumber" INT,
+    ADD COLUMN IF NOT EXISTS "CurrentFractionNumber" INT,
+    ADD COLUMN IF NOT EXISTS "TreatmentTerminationStatus" TEXT;
 
 -- ----------------------------
 -- BeamLimitingDevicePositionSequence
@@ -156,12 +164,18 @@ BEGIN
             INSERT INTO flathr."TreatmentSessionBeamSequence" (
                 "SOPInstanceUID",
                 "BeamNumber",
-                "TreatmentDeliveryType"
+                "TreatmentDeliveryType",
+                "ReferencedBeamNumber",
+                "CurrentFractionNumber",
+                "TreatmentTerminationStatus"
             )
             VALUES (
                 uid,
                 flathr.get_int(beam,'BeamNumber'),
-                flathr.get_text(beam,'TreatmentDeliveryType')
+                flathr.get_text(beam,'TreatmentDeliveryType'),
+                flathr.get_int(beam,'ReferencedBeamNumber'),
+                flathr.get_int(beam,'CurrentFractionNumber'),
+                flathr.get_text(beam,'TreatmentTerminationStatus')
             )
             RETURNING "TreatmentSessionBeamSequenceID" INTO v_beam_id;
 

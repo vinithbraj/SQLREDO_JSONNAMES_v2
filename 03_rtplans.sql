@@ -125,6 +125,21 @@ CREATE TABLE IF NOT EXISTS flathr."FractionGroupSequence" (
 );
 
 -- ----------------------------
+-- ReferencedBeamSequence
+-- ----------------------------
+CREATE TABLE IF NOT EXISTS flathr."ReferencedBeamSequence" (
+    "ReferencedBeamSequenceID" BIGSERIAL PRIMARY KEY,
+    "FractionGroupSequenceID" BIGINT
+        REFERENCES flathr."FractionGroupSequence"("FractionGroupSequenceID"),
+
+    "ReferencedBeamNumber" INT,
+    "BeamDose" FLOAT,
+    "BeamMeterset" FLOAT,
+    "BeamDoseType" TEXT,
+    "ReferencedDoseReferenceUID" TEXT
+);
+
+-- ----------------------------
 -- PatientSetupSequence
 -- ----------------------------
 CREATE TABLE IF NOT EXISTS flathr."PatientSetupSequence" (
@@ -175,10 +190,12 @@ DECLARE
     cp JSONB;
     dr JSONB;
     fg JSONB;
+    ref_beam JSONB;
     setup JSONB;
     tol JSONB;
 
     v_beam_id BIGINT;
+    v_fraction_group_id BIGINT;
 BEGIN
     pid := flathr.ensure_patient(js);
     study_uid := flathr.ensure_study(js, pid);
@@ -364,7 +381,30 @@ BEGIN
                 flathr.get_text(fg,'FractionPattern'),
                 flathr.get_int(fg,'NumberOfFractionPatternDigitsPerDay'),
                 flathr.get_int(fg,'RepeatFractionCycleLength')
-            );
+            )
+            RETURNING "FractionGroupSequenceID" INTO v_fraction_group_id;
+
+            IF fg ? 'ReferencedBeamSequence' THEN
+                FOR ref_beam IN SELECT * FROM jsonb_array_elements(fg->'ReferencedBeamSequence')
+                LOOP
+                    INSERT INTO flathr."ReferencedBeamSequence" (
+                        "FractionGroupSequenceID",
+                        "ReferencedBeamNumber",
+                        "BeamDose",
+                        "BeamMeterset",
+                        "BeamDoseType",
+                        "ReferencedDoseReferenceUID"
+                    )
+                    VALUES (
+                        v_fraction_group_id,
+                        flathr.get_int(ref_beam,'ReferencedBeamNumber'),
+                        flathr.get_float(ref_beam,'BeamDose'),
+                        flathr.get_float(ref_beam,'BeamMeterset'),
+                        flathr.get_text(ref_beam,'BeamDoseType'),
+                        flathr.get_text(ref_beam,'ReferencedDoseReferenceUID')
+                    );
+                END LOOP;
+            END IF;
         END LOOP;
     END IF;
 
