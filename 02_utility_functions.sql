@@ -184,13 +184,14 @@ BEGIN
         RETURN NULL;
     END IF;
 
-    INSERT INTO flathr."Instance" (
+    INSERT INTO flathr."Instance" AS inst (
         "SOPInstanceUID",
         "SeriesInstanceUID",
         "SOPClassUID",
         "InstanceNumber",
         "InstanceCreationDate",
-        "InstanceCreationTime"
+        "InstanceCreationTime",
+        "ImageType"
     )
     VALUES (
         uid,
@@ -198,9 +199,11 @@ BEGIN
         js->>'SOPClassUID',
         js->>'InstanceNumber',
         flathr.normalize_date(js->>'InstanceCreationDate'),
-        flathr.normalize_time(js->>'InstanceCreationTime')
+        flathr.normalize_time(js->>'InstanceCreationTime'),
+        js->>'ImageType'
     )
-    ON CONFLICT ("SOPInstanceUID") DO NOTHING;
+    ON CONFLICT ("SOPInstanceUID") DO UPDATE
+    SET "ImageType" = COALESCE(EXCLUDED."ImageType", inst."ImageType");
 
     RETURN uid;
 END;

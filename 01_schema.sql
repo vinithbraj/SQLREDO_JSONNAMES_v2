@@ -58,5 +58,11 @@ CREATE TABLE IF NOT EXISTS flathr."Instance" (
     "SOPClassUID" TEXT,
     "InstanceNumber" TEXT,
     "InstanceCreationDate" DATE,
-    "InstanceCreationTime" TIME
+    "InstanceCreationTime" TIME,
+    "ImageType" TEXT
 );
+
+-- Existing deployments may already have flathr."Instance" from an older
+-- version of this script. Keep the migration non-destructive and idempotent.
+ALTER TABLE IF EXISTS flathr."Instance"
+ADD COLUMN IF NOT EXISTS "ImageType" TEXT;

@@ -61,7 +61,8 @@ Safety rules:
 
     - No --commit means no CEREBRO_v1 changes.
     - --commit means write to CEREBRO_v1.
-    - BRAINMETS_v4 is opened as a read-only source session.
+    - Source databases are opened as read-only sessions.
+    - BRAINMETS_v4 is always checked before CANONICAL_v1 when both are configured.
     - Existing CEREBRO_v1 rows with the same natural IDs are overwritten.
     - Child rows with serial IDs are deleted/reinserted with fresh IDs so their
       relationships stay correct in CEREBRO_v1.
@@ -104,6 +105,10 @@ DEFAULT_SOURCE_DB = "BRAINMETS_v4"
 DEFAULT_FALLBACK_SOURCE_DB = "CANONICAL_v1"
 DEFAULT_TARGET_DB = "CEREBRO_v1"
 DEFAULT_SCHEMA = "flathr"
+SOURCE_DB_PRECEDENCE = {
+    DEFAULT_SOURCE_DB.lower(): 0,
+    DEFAULT_FALLBACK_SOURCE_DB.lower(): 1,
+}
 
 SCRIPT_README = __doc__
 
@@ -297,6 +302,14 @@ class DbMeta:
     def copy_columns(self, table: str) -> list[str]:
         target = set(self.target_columns[table])
         return [col for col in self.source_columns[table] if col in target]
+
+
+def natural_key_tuple(row: Mapping[str, Any], pk_cols: Sequence[str]) -> tuple[Any, ...]:
+    return tuple(row.get(pk_col) for pk_col in pk_cols)
+
+
+def single_col_key(value: Any) -> tuple[Any, ...]:
+    return (value,)
 
 
 def normalize_header(header: str) -> str:
@@ -743,17 +756,52 @@ def delete_by_values(conn, schema: str, table: str, value_col: str, values: Sequ
         return int(cur.rowcount)
 
 
-def ensure_sequence_at_max(conn, schema: str, table: str, pk_col: str) -> None:
+def find_owned_sequence_name(conn, schema: str, table: str, pk_col: str) -> str | None:
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT pg_get_serial_sequence(%s, %s)",
-            (f'{schema}."{table}"', pk_col),
+            "SELECT pg_get_serial_sequence(format('%I.%I', %s, %s), %s)",
+            (schema, table, pk_col),
         )
         row = cur.fetchone()
         sequence_name = row[0] if row else None
-        if not sequence_name:
-            return
+        if sequence_name:
+            return sequence_name
 
+        cur.execute(
+            """
+            SELECT format('%I.%I', seq_ns.nspname, seq.relname)
+            FROM pg_class tbl
+            JOIN pg_namespace tbl_ns
+              ON tbl_ns.oid = tbl.relnamespace
+            JOIN pg_attribute attr
+              ON attr.attrelid = tbl.oid
+            JOIN pg_depend dep
+              ON dep.refobjid = tbl.oid
+             AND dep.refobjsubid = attr.attnum
+             AND dep.deptype IN ('a', 'i')
+            JOIN pg_class seq
+              ON seq.oid = dep.objid
+             AND seq.relkind = 'S'
+            JOIN pg_namespace seq_ns
+              ON seq_ns.oid = seq.relnamespace
+            WHERE tbl_ns.nspname = %s
+              AND tbl.relname = %s
+              AND attr.attname = %s
+            ORDER BY dep.deptype DESC
+            LIMIT 1
+            """,
+            (schema, table, pk_col),
+        )
+        row = cur.fetchone()
+        return row[0] if row else None
+
+
+def ensure_sequence_at_max(conn, schema: str, table: str, pk_col: str) -> None:
+    sequence_name = find_owned_sequence_name(conn, schema, table, pk_col)
+    if not sequence_name:
+        return
+
+    with conn.cursor() as cur:
         max_query = sql.SQL("SELECT MAX({pk}) FROM {table}").format(
             pk=sql.Identifier(pk_col),
             table=table_ref(schema, table),
@@ -789,6 +837,7 @@ def upsert_rows(
     columns: Sequence[str],
     dry_run: bool,
     stats: CopyStats,
+    protected_keys: set[tuple[Any, ...]] | None = None,
 ) -> None:
     usable_rows = [
         row
@@ -798,6 +847,24 @@ def upsert_rows(
     stats.add(table, "selected", len(usable_rows))
     if not usable_rows:
         return
+
+    protected_keys = protected_keys or set()
+    if protected_keys:
+        unprotected_rows = []
+        protected_count = 0
+        for row in usable_rows:
+            if natural_key_tuple(row, pk_cols) in protected_keys:
+                protected_count += 1
+            else:
+                unprotected_rows.append(row)
+        stats.add(
+            table,
+            "protected_from_lower_source" if not dry_run else "would_protect_from_lower_source",
+            protected_count,
+        )
+        usable_rows = unprotected_rows
+        if not usable_rows:
+            return
 
     existing = existing_natural_count(conn, schema, table, pk_cols, usable_rows)
     stats.add(table, "overwritten" if not dry_run else "would_overwrite", existing)
@@ -1218,6 +1285,54 @@ def gather_study_graph(
     )
 
 
+def graph_natural_keys(graph: StudyGraph) -> dict[str, set[tuple[Any, ...]]]:
+    return {
+        "Patient": {single_col_key(value) for value in graph.patient_ids},
+        "Study": {single_col_key(graph.study_uid)} if graph.study_uid else set(),
+        "Series": {single_col_key(value) for value in graph.series_uids},
+        "Instance": {single_col_key(value) for value in graph.instance_sops},
+        "RTPlan": {single_col_key(value) for value in graph.rtplan_sops},
+        "RTSTRUCT": {single_col_key(value) for value in graph.rtstruct_sops},
+        "RTDOSE": {single_col_key(value) for value in graph.rtdose_sops},
+        "REG": {single_col_key(value) for value in graph.reg_sops},
+        "RTRECORD": {single_col_key(value) for value in graph.rtrecord_sops},
+    }
+
+
+def protected_natural_keys_for_source(
+    copied_natural_key_ranks: Mapping[str, Mapping[tuple[Any, ...], int]],
+    table: str,
+    source_rank: int,
+) -> set[tuple[Any, ...]]:
+    return {
+        key
+        for key, copied_rank in copied_natural_key_ranks.get(table, {}).items()
+        if copied_rank < source_rank
+    }
+
+
+def unprotected_natural_values(
+    values: Sequence[Any],
+    protected_keys: set[tuple[Any, ...]],
+) -> list[Any]:
+    if not protected_keys:
+        return list(values)
+    return [value for value in values if single_col_key(value) not in protected_keys]
+
+
+def record_graph_natural_key_ranks(
+    copied_natural_key_ranks: dict[str, dict[tuple[Any, ...], int]],
+    graph: StudyGraph,
+    source_rank: int,
+) -> None:
+    for table, keys in graph_natural_keys(graph).items():
+        table_ranks = copied_natural_key_ranks.setdefault(table, {})
+        for key in keys:
+            existing_rank = table_ranks.get(key)
+            if existing_rank is None or source_rank < existing_rank:
+                table_ranks[key] = source_rank
+
+
 def find_missing_source_patients(source_conn, meta: DbMeta, patient_ids: Sequence[str]) -> list[str]:
     requested = sorted({clean_text(patient_id) for patient_id in patient_ids if clean_text(patient_id)})
     if not requested:
@@ -1244,6 +1359,7 @@ def copy_natural_table_by_values(
     values: Sequence[Any],
     dry_run: bool,
     stats: CopyStats,
+    protected_keys: set[tuple[Any, ...]] | None = None,
 ) -> None:
     rows = fetch_by_values(source_conn, meta.schema, table, meta.copy_columns(table), filter_col, values)
     upsert_rows(
@@ -1255,6 +1371,7 @@ def copy_natural_table_by_values(
         meta.copy_columns(table),
         dry_run,
         stats,
+        protected_keys=protected_keys,
     )
 
 
@@ -1265,9 +1382,11 @@ def copy_study_graph(
     graph: StudyGraph,
     dry_run: bool,
     stats: CopyStats,
+    protected_natural_keys: Mapping[str, set[tuple[Any, ...]]] | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> None:
     emit = progress_callback or (lambda _message: None)
+    protected_natural_keys = protected_natural_keys or {}
 
     emit("copying Patient/Study/Series/Instance rows")
     copy_natural_table_by_values(
@@ -1279,6 +1398,7 @@ def copy_study_graph(
         graph.patient_ids,
         dry_run,
         stats,
+        protected_keys=protected_natural_keys.get("Patient"),
     )
     copy_natural_table_by_values(
         source_conn,
@@ -1289,6 +1409,7 @@ def copy_study_graph(
         (graph.study_uid,),
         dry_run,
         stats,
+        protected_keys=protected_natural_keys.get("Study"),
     )
     copy_natural_table_by_values(
         source_conn,
@@ -1299,6 +1420,7 @@ def copy_study_graph(
         graph.series_uids,
         dry_run,
         stats,
+        protected_keys=protected_natural_keys.get("Series"),
     )
     copy_natural_table_by_values(
         source_conn,
@@ -1309,6 +1431,7 @@ def copy_study_graph(
         graph.instance_sops,
         dry_run,
         stats,
+        protected_keys=protected_natural_keys.get("Instance"),
     )
 
     emit("copying RT modality parent rows")
@@ -1328,7 +1451,25 @@ def copy_study_graph(
             values,
             dry_run,
             stats,
+            protected_keys=protected_natural_keys.get(table),
         )
+
+    rtplan_sops = unprotected_natural_values(
+        graph.rtplan_sops,
+        protected_natural_keys.get("RTPlan", set()),
+    )
+    rtstruct_sops = unprotected_natural_values(
+        graph.rtstruct_sops,
+        protected_natural_keys.get("RTSTRUCT", set()),
+    )
+    reg_sops = unprotected_natural_values(
+        graph.reg_sops,
+        protected_natural_keys.get("REG", set()),
+    )
+    rtrecord_sops = unprotected_natural_values(
+        graph.rtrecord_sops,
+        protected_natural_keys.get("RTRECORD", set()),
+    )
 
     emit("copying RTPlan sequence rows")
     replace_serial_parent_with_children(
@@ -1338,7 +1479,7 @@ def copy_study_graph(
         parent_table="BeamSequence",
         parent_pk="BeamSequenceID",
         parent_filter_col="SOPInstanceUID",
-        parent_filter_values=graph.rtplan_sops,
+        parent_filter_values=rtplan_sops,
         child_specs=(ChildSpec("ControlPointSequence", "BeamSequenceID"),),
         dry_run=dry_run,
         stats=stats,
@@ -1350,7 +1491,7 @@ def copy_study_graph(
         parent_table="FractionGroupSequence",
         parent_pk="FractionGroupSequenceID",
         parent_filter_col="SOPInstanceUID",
-        parent_filter_values=graph.rtplan_sops,
+        parent_filter_values=rtplan_sops,
         child_specs=(ChildSpec("ReferencedBeamSequence", "FractionGroupSequenceID"),),
         dry_run=dry_run,
         stats=stats,
@@ -1362,7 +1503,7 @@ def copy_study_graph(
             meta,
             table,
             parent_col,
-            graph.rtplan_sops,
+            rtplan_sops,
             dry_run,
             stats,
         )
@@ -1375,7 +1516,7 @@ def copy_study_graph(
             meta,
             table,
             parent_col,
-            graph.rtstruct_sops,
+            rtstruct_sops,
             dry_run,
             stats,
         )
@@ -1388,7 +1529,7 @@ def copy_study_graph(
         parent_table="RegistrationSequence",
         parent_pk="RegistrationSequenceID",
         parent_filter_col="SOPInstanceUID",
-        parent_filter_values=graph.reg_sops,
+        parent_filter_values=reg_sops,
         child_specs=(
             ChildSpec("MatrixRegistrationSequence", "RegistrationSequenceID"),
             ChildSpec("ReferencedSeriesSequence", "RegistrationSequenceID"),
@@ -1404,7 +1545,7 @@ def copy_study_graph(
         meta,
         "TreatmentMachineSequence",
         "SOPInstanceUID",
-        graph.rtrecord_sops,
+        rtrecord_sops,
         dry_run,
         stats,
     )
@@ -1415,7 +1556,7 @@ def copy_study_graph(
         parent_table="TreatmentSessionBeamSequence",
         parent_pk="TreatmentSessionBeamSequenceID",
         parent_filter_col="SOPInstanceUID",
-        parent_filter_values=graph.rtrecord_sops,
+        parent_filter_values=rtrecord_sops,
         child_specs=(
             ChildSpec("BeamLimitingDevicePositionSequence", "TreatmentSessionBeamSequenceID"),
             ChildSpec("ControlPointDeliverySequence", "TreatmentSessionBeamSequenceID"),
@@ -1732,6 +1873,10 @@ def build_connection_info(args: argparse.Namespace, role: str) -> dict[str, Any]
     }
 
 
+def source_db_precedence(dbname: Any) -> int:
+    return SOURCE_DB_PRECEDENCE.get(clean_text(dbname).lower(), len(SOURCE_DB_PRECEDENCE))
+
+
 def source_connection_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
     specs = [
         {
@@ -1753,7 +1898,14 @@ def source_connection_specs(args: argparse.Namespace) -> list[dict[str, Any]]:
             }
         )
 
-    return specs
+    return sorted(
+        specs,
+        key=lambda spec: (
+            source_db_precedence(spec["dbname"]),
+            0 if spec["label"] == "primary" else 1,
+            clean_text(spec["dbname"]).lower(),
+        ),
+    )
 
 
 def tag_source_plans(
@@ -1863,6 +2015,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     importable_patient_ids: set[str] = set()
     missing_patient_ids_seen: set[str] = set()
     copied_seed_uids: set[str] = set()
+    copied_natural_key_ranks: dict[str, dict[tuple[Any, ...], int]] = {}
     show_progress = not args.quiet
     dry_run = not args.commit
 
@@ -1885,6 +2038,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         target_info = build_connection_info(args, "target")
         source_specs = source_connection_specs(args)
+        source_rank_by_key = {
+            spec["key"]: source_db_precedence(spec["dbname"])
+            for spec in source_specs
+        }
+        source_order_by_key = {
+            spec["key"]: index
+            for index, spec in enumerate(source_specs)
+        }
         source_db_label = ", ".join(spec["dbname"] for spec in source_specs)
         progress(show_progress, f"Connecting to source DBs {source_db_label} and target {args.target_dbname}")
         target_conn = connect_db(target_info)
@@ -1983,8 +2144,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         study_items = [
             (source_key, study_uid, seed_uids)
-            for (source_key, study_uid), seed_uids in sorted(study_to_seed_uids.items())
+            for (source_key, study_uid), seed_uids in study_to_seed_uids.items()
         ]
+        study_items.sort(
+            key=lambda item: (
+                source_rank_by_key.get(item[0], len(SOURCE_DB_PRECEDENCE)),
+                source_order_by_key.get(item[0], len(source_order_by_key)),
+                item[1],
+            )
+        )
         if args.limit_studies is not None:
             study_items = study_items[: args.limit_studies]
         selected_study_to_seed_uids: dict[str, list[str]] = defaultdict(list)
@@ -2016,6 +2184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             source_db = source_db_names[source_key]
             source_conn_for_study = source_conns[source_key]
             meta = source_metas[source_key]
+            source_rank = source_rank_by_key.get(source_key, len(SOURCE_DB_PRECEDENCE))
             try:
                 progress(
                     show_progress,
@@ -2068,6 +2237,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     graph,
                     dry_run,
                     stats,
+                    protected_natural_keys={
+                        table: protected_natural_keys_for_source(
+                            copied_natural_key_ranks,
+                            table,
+                            source_rank,
+                        )
+                        for table in NATURAL_TABLE_PK
+                    },
                     progress_callback=lambda msg, i=index, n=total_studies, db=source_db: progress(
                         show_progress,
                         f"[{i}/{n}] {db}: {msg}",
@@ -2075,11 +2252,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 if args.commit:
                     target_conn.commit()
+                    record_graph_natural_key_ranks(copied_natural_key_ranks, graph, source_rank)
                     importable_patient_ids.update(graph_patient_ids - missing_patient_id_set)
                     copied_seed_uids.update(clean_text(uid) for uid in seed_plan_uids if clean_text(uid))
                     progress(show_progress, f"[{index}/{total_studies}] Committed study {study_uid} from {source_db}")
                 else:
                     target_conn.rollback()
+                    record_graph_natural_key_ranks(copied_natural_key_ranks, graph, source_rank)
                     importable_patient_ids.update(graph_patient_ids - missing_patient_id_set)
                     copied_seed_uids.update(clean_text(uid) for uid in seed_plan_uids if clean_text(uid))
                     progress(show_progress, f"[{index}/{total_studies}] Dry-run complete for study {study_uid} from {source_db}")
